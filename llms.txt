@@ -4,7 +4,7 @@ Application-layer building blocks for agents written in Blood: agent loop, tool 
 
 ## Rules for AI agents using this package
 - Namespace per module: `blood_agent.<module>`. No imports; call qualified names.
-- Zero dependencies. Blood 0.0.21 pre-alpha. Deterministic, no hidden state.
+- Zero dependencies. Blood 0.0.21 / 0.0.22 pre-alpha. Deterministic, no hidden state.
 - Counter variables need types: `let i: i64 = 0` (else `untyped_literal`).
 - String interpolation `"${expr}"`; no `+` concatenation, use `push`.
 - Verify with `blood test` — inline tests are the specification.
