@@ -61,6 +61,16 @@ Pull requests are reviewed before merge. A PR must: pass `blood test`
 inline tests for new behaviour. AI assistance is welcome — disclose it
 in the PR description.
 
+### Early launch incentive
+
+As an early launch incentive for early contributors: anyone who submits
+more than three PRs across the five Blood ecosystem packages
+(blood-kit, blood-graphics, blood-net, blood-agent, blood-pip) will
+receive a **0.5 USD** reward. Only PRs that pass CI and are merged
+count; trivial or spam PRs do not. To claim the reward, contact the
+maintainer to arrange payout — please do not post payment details in
+PRs or issues.
+
 ## Limitations & compatibility
 
 - Blood is pre-alpha (0.0.21): no back-compat before 1.0, APIs may need

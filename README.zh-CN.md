@@ -50,6 +50,14 @@ CI（`.github/workflows/ci.yml`）在 push 和 PR 时跑同样的测试。
 
 PR 合并前会审查。PR 必须：通过 `blood test`（CI 显示状态）、说明改了什么为什么改、新行为带内联测试。欢迎 AI 协助——在 PR 描述里声明即可。
 
+### 前期启动激励
+
+作为前期启动计划的一部分，面向早期贡献者：在五个 Blood 生态包
+（blood-kit、blood-graphics、blood-net、blood-agent、blood-pip）累计
+提交三个以上 PR 的贡献者，可获得 **0.5 USD** 奖励。只有通过 CI 且
+被合并的 PR 才计入，凑数/刷量 PR 不计。领取奖励请联系维护者确认
+发放方式——请不要在 PR 或 issue 里公开支付信息。
+
 ## 限制与兼容性
 
 - Blood 是 pre-alpha（0.0.21）：1.0 前不保证兼容，每个 Blood 版本可能需要调整。只用核心语言 + `std` 服务，保证可移植。
