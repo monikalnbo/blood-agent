@@ -1,5 +1,7 @@
 # blood-agent
 
+English | [简体中文](README.zh-CN.md)
+
 Application-layer building blocks for agents written in Blood: agent loop, tool registry, memory, RAG retrieval and DAG workflows — one package, exported by module.
 
 Secondary to the general libraries: Blood is a language AI agents write code in, and this package is for the cases where that code is itself an agent.

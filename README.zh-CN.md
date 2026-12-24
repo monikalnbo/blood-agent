@@ -1,0 +1,61 @@
+# blood-agent
+
+[English](README.md) | 简体中文
+
+Blood 的 agent 应用层积木：agent 循环、工具注册表、记忆、RAG 检索、DAG 工作流，一个包按模块导出。
+
+这是次要包：Blood 是 AI agent 写代码用的语言，本包服务于「写出来的代码本身是个 agent」的场景。
+
+Blood 是一门 AI agent 写代码用的语言，绝大部分 Blood 代码由 AI 生成、基本无人审核。本包为此而设计：命名可预测、签名简单、错误结构化可机读、示例可直接复制、行为确定、无隐藏全局状态、内联测试即规格（`blood test` 验证每个模块）。故意做成一个大包——agent 不在乎包多大，只在乎需要的功能能不能用。
+
+在 Blood 0.0.21（pre-alpha）上实测。除 `std` 外零依赖。
+
+## 安装
+
+```sh
+blood pkg add github:monikalnbo/blood-agent@v0.1.0
+# 或用 blood-pip 本地 vendored 安装：
+blood-pip install blood_agent --target my-app
+```
+
+## 模块
+
+| 模块 | 文件 | API 规模 |
+|---|---|---|
+| `blood_agent.agent` | `agent.blood` | 38 个公开项 |
+| `blood_agent.tools` | `tools.blood` | 38 个公开项 |
+| `blood_agent.memory` | `memory.blood` | 39 个公开项 |
+| `blood_agent.rag` | `rag.blood` | 19 个公开项 |
+| `blood_agent.workflow` | `workflow.blood` | 22 个公开项 |
+
+用限定名调用，如 `blood_agent.<模块>.函数(...)`。Blood 没有 import。
+
+## 示例
+
+```blood
+// 注册工具后逐步驱动循环；完整模拟轨迹（工具调用 -> 结果 -> 最终答案）见 agent.blood 的测试。
+```
+
+更多可复制示例在每个模块的内联测试里。
+
+## 测试
+
+```sh
+blood test   # 运行每个模块的内联测试
+```
+
+CI（`.github/workflows/ci.yml`）在 push 和 PR 时跑同样的测试。
+
+## 贡献
+
+PR 合并前会审查。PR 必须：通过 `blood test`（CI 显示状态）、说明改了什么为什么改、新行为带内联测试。欢迎 AI 协助——在 PR 描述里声明即可。
+
+## 限制与兼容性
+
+- Blood 是 pre-alpha（0.0.21）：1.0 前不保证兼容，每个 Blood 版本可能需要调整。只用核心语言 + `std` 服务，保证可移植。
+- Blood 官方已有 `pkg/*` 包和丰富的 `std`。本包是轻量、可读、agent 友好的替代集，不是官方包的替代品，README 里也如实写明。
+- 各模块的具体限制写在对应 `.blood` 文件顶部。
+
+## 许可证
+
+APACHENC-1.0（Apache License 2.0 + NO CLAUDE 排除条款）——**source-available（源码可见）**，不是 OSI 开源。见 [LICENSE](LICENSE)。
