@@ -1,0 +1,472 @@
+/// blood_tools — tool definitions, a registry, argument validation and
+/// result wrapping for agent-style programs in Blood (pre-alpha 0.0.21).
+///
+/// A `Tool` is data: a name, a description and a parameter list (name,
+/// type tag, required or not). A `Registry` holds tool definitions,
+/// validates a call's arguments against them, and dispatches to a
+/// handler the caller passes in at the call site.
+///
+/// Why the handler is passed per call instead of stored per tool:
+/// Blood closures are second-class — a closure literal can be passed
+/// directly as a call argument but cannot be stored in a local or a
+/// struct field (see the language reference, "Closures"). Mainstream
+/// agent frameworks (LangChain, OpenAI Agents SDK, ...) register a
+/// callable object per tool; Blood cannot express that registry, so
+/// this package splits the two halves: definitions live in the
+/// registry, behaviour lives in one handler function that routes by
+/// tool name. A named `fn` or a closure literal both fit the handler
+/// slot. The upside is that the registry stays plain inspectable data
+/// (print it, diff it, render it into a prompt); the cost is one
+/// name-matching function per program instead of per-tool callbacks.
+///
+/// Zero dependencies: only core language + `str` / `Vec`.
+namespace blood_agent.tools
+
+/// The type tag of a tool parameter or argument. Tags are deliberately
+/// coarse — the four shapes model tool calls actually produce — and
+/// values travel as text, so a handler parses what it needs.
+@derive(Copy, Eq)
+pub enum TypeTag {
+    Text
+    Integer
+    Number
+    Bool
+}
+
+/// `"string"`, `"integer"`, `"number"` or `"bool"` — the spellings
+/// used in JSON-Schema-style tool descriptions.
+pub fn TypeTag.name(tag: TypeTag) -> str {
+    match tag {
+        .Text => "string",
+        .Integer => "integer",
+        .Number => "number",
+        .Bool => "bool",
+    }
+}
+
+/// One declared parameter of a tool.
+pub struct Param {
+    pub name: str
+    pub type_tag: TypeTag
+    pub required: bool
+    pub description: str
+}
+
+pub fn Param.required(name: str, type_tag: TypeTag, description: str) -> Param {
+    Param { name: name.clone(), type_tag, required: true, description: description.clone() }
+}
+
+pub fn Param.optional(name: str, type_tag: TypeTag, description: str) -> Param {
+    Param { name: name.clone(), type_tag, required: false, description: description.clone() }
+}
+
+/// `"query: string (required)"` / `"limit: integer (optional)"`.
+pub fn Param.describe(param: Param) -> str {
+    let req = if param.required { "required" } else { "optional" }
+    "${param.name}: ${param.type_tag.name()} (${req})"
+}
+
+/// A tool definition: pure data, no behaviour attached.
+pub struct Tool {
+    pub name: str
+    pub description: str
+    pub params: Vec<Param>
+}
+
+pub fn Tool.new(name: str, description: str) -> Tool {
+    Tool { name: name.clone(), description: description.clone(), params: [] }
+}
+
+/// Append a parameter declaration. Returns false (changing nothing)
+/// when a parameter with the same name is already declared.
+pub fn Tool.add_param(mut tool: Tool, param: Param) -> bool {
+    if tool.param(param.name).is_some() { return false }
+    tool.params.push(param.clone())
+    true
+}
+
+/// The declared parameter called `name` (a clone), or `.None`.
+pub fn Tool.param(tool: Tool, name: str) -> Option<Param> {
+    let i: u64 = 0
+    while i < tool.params.len() {
+        if tool.params[i].name == name { return .Some(tool.params[i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+/// One-line spec suitable for a prompt or a log:
+/// `"search(query: string (required), limit: integer (optional)) — Search the web"`.
+pub fn Tool.describe(tool: Tool) -> str {
+    let out = "${tool.name}("
+    let i: u64 = 0
+    while i < tool.params.len() {
+        if i > 0 { out.push(", ") }
+        out.push(tool.params[i].describe())
+        i += 1
+    }
+    out.push(") — ")
+    out.push(tool.description.clone())
+    out
+}
+
+/// One argument supplied with a call: name, type tag, value as text.
+pub struct Arg {
+    pub name: str
+    pub type_tag: TypeTag
+    pub value: str
+}
+
+pub fn Arg.text(name: str, value: str) -> Arg {
+    Arg { name: name.clone(), type_tag: TypeTag.Text, value: value.clone() }
+}
+
+pub fn Arg.integer(name: str, value: i64) -> Arg {
+    Arg { name: name.clone(), type_tag: TypeTag.Integer, value: "${value}" }
+}
+
+pub fn Arg.number(name: str, value: f64) -> Arg {
+    Arg { name: name.clone(), type_tag: TypeTag.Number, value: "${value}" }
+}
+
+pub fn Arg.bool(name: str, value: bool) -> Arg {
+    Arg { name: name.clone(), type_tag: TypeTag.Bool, value: if value { "true" } else { "false" } }
+}
+
+/// The value of the argument called `name`, or `.None`. The lookup a
+/// handler uses after validation has passed.
+pub fn arg_value(args: Vec<Arg>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i].name == name { return .Some(args[i].value.clone()) }
+        i += 1
+    }
+    .None
+}
+
+/// Why a call failed validation.
+@derive(Copy, Eq)
+pub enum ValidationKind {
+    UnknownTool
+    MissingRequired
+    TypeMismatch
+    UnknownParam
+}
+
+pub fn ValidationKind.name(kind: ValidationKind) -> str {
+    match kind {
+        .UnknownTool => "unknown_tool",
+        .MissingRequired => "missing_required",
+        .TypeMismatch => "type_mismatch",
+        .UnknownParam => "unknown_param",
+    }
+}
+
+/// A structured validation failure: machine-readable `kind` plus the
+/// offending parameter and the expected / actual type tags, so a
+/// caller (or a model reading the error back) can fix the call.
+pub struct ValidationError {
+    pub kind: ValidationKind
+    pub tool: str
+    pub param: str
+    pub expected: str
+    pub got: str
+    pub message: str
+}
+
+/// `"type_mismatch: tool 'search' parameter 'limit' expects integer, got string"`.
+pub fn ValidationError.describe(error: ValidationError) -> str {
+    "${error.kind.name()}: ${error.message}"
+}
+
+priv fn validation_error(kind: ValidationKind, tool: str, param: str, expected: str, got: str, message: str) -> ValidationError {
+    ValidationError {
+        kind,
+        tool: tool.clone(),
+        param: param.clone(),
+        expected: expected.clone(),
+        got: got.clone(),
+        message: message.clone(),
+    }
+}
+
+/// Validate `args` against `tool`'s parameter list. Returns `.None`
+/// when the call is well-formed, otherwise the first problem found:
+/// an undeclared argument, a type-tag mismatch, or a missing required
+/// parameter (checked in that order).
+pub fn validate(tool: Tool, args: Vec<Arg>) -> Option<ValidationError> {
+    let i: u64 = 0
+    while i < args.len() {
+        match tool.param(args[i].name) {
+            .None => return .Some(validation_error(
+                ValidationKind.UnknownParam, tool.name, args[i].name, "", args[i].type_tag.name(),
+                "tool '${tool.name}' has no parameter '${args[i].name}'",
+            ))
+            .Some(declared) => {
+                if declared.type_tag != args[i].type_tag {
+                    return .Some(validation_error(
+                        ValidationKind.TypeMismatch, tool.name, args[i].name,
+                        declared.type_tag.name(), args[i].type_tag.name(),
+                        "tool '${tool.name}' parameter '${args[i].name}' expects ${declared.type_tag.name()}, got ${args[i].type_tag.name()}",
+                    ))
+                }
+            }
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < tool.params.len() {
+        if tool.params[j].required && arg_value(args, tool.params[j].name).is_none() {
+            return .Some(validation_error(
+                ValidationKind.MissingRequired, tool.name, tool.params[j].name,
+                tool.params[j].type_tag.name(), "",
+                "tool '${tool.name}' is missing required parameter '${tool.params[j].name}' (${tool.params[j].type_tag.name()})",
+            ))
+        }
+        j += 1
+    }
+    .None
+}
+
+/// The outcome of a tool call, as text either way: `Ok` carries the
+/// result a model should read, `Error` the failure it should react to.
+pub enum ToolResult {
+    Ok(str)
+    Error(str)
+}
+
+pub fn ToolResult.ok(text: str) -> ToolResult { ToolResult.Ok(text.clone()) }
+pub fn ToolResult.error(text: str) -> ToolResult { ToolResult.Error(text.clone()) }
+
+pub fn ToolResult.is_ok(result: ToolResult) -> bool {
+    match result {
+        .Ok(_) => true
+        .Error(_) => false
+    }
+}
+
+/// The payload text, whichever side it is on.
+pub fn ToolResult.text(result: ToolResult) -> str {
+    match result {
+        .Ok(text) => text.clone()
+        .Error(text) => text.clone()
+    }
+}
+
+/// `"ok: ..."` / `"error: ..."` — the line to record in a transcript.
+pub fn ToolResult.render(result: ToolResult) -> str {
+    match result {
+        .Ok(text) => "ok: ${text}"
+        .Error(text) => "error: ${text}"
+    }
+}
+
+/// A set of tool definitions, in registration order.
+pub struct Registry {
+    pub tools: Vec<Tool>
+}
+
+pub fn Registry.new() -> Registry { Registry { tools: [] } }
+
+/// Register a tool definition. Returns false (keeping the original)
+/// when a tool with the same name is already registered.
+pub fn Registry.register(mut registry: Registry, tool: Tool) -> bool {
+    if registry.contains(tool.name) { return false }
+    registry.tools.push(tool.clone())
+    true
+}
+
+pub fn Registry.contains(registry: Registry, name: str) -> bool {
+    registry.lookup(name).is_some()
+}
+
+/// The registered tool called `name` (a clone), or `.None`.
+pub fn Registry.lookup(registry: Registry, name: str) -> Option<Tool> {
+    let i: u64 = 0
+    while i < registry.tools.len() {
+        if registry.tools[i].name == name { return .Some(registry.tools[i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+pub fn Registry.len(registry: Registry) -> u64 { registry.tools.len() }
+
+/// Registered tool names, in registration order.
+pub fn Registry.list_names(registry: Registry) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < registry.tools.len() {
+        out.push(registry.tools[i].name.clone())
+        i += 1
+    }
+    out
+}
+
+/// Every tool's one-line spec, newline-joined — the block to paste
+/// into a system prompt so a model knows what it may call.
+pub fn Registry.describe_all(registry: Registry) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < registry.tools.len() {
+        if i > 0 { out.push("\n") }
+        out.push(registry.tools[i].describe())
+        i += 1
+    }
+    out
+}
+
+/// Validate a call by name without running it: `.None` when the tool
+/// exists and the arguments are well-formed.
+pub fn Registry.validate_call(registry: Registry, name: str, args: Vec<Arg>) -> Option<ValidationError> {
+    match registry.lookup(name) {
+        .None => .Some(validation_error(
+            ValidationKind.UnknownTool, name, "", "", "",
+            "no tool named '${name}' is registered",
+        ))
+        .Some(tool) => validate(tool, args)
+    }
+}
+
+/// Validate then dispatch. Unknown tools and invalid arguments come
+/// back as `ToolResult.Error` carrying the structured validation
+/// message; a valid call goes to `handler`, which routes on the tool
+/// name. The handler is a closure-type parameter: pass a closure
+/// literal or a named `fn` directly at the call site (Blood closures
+/// are second-class and cannot be stored in the registry).
+pub fn Registry.call(registry: Registry, name: str, args: Vec<Arg>, handler: (str, Vec<Arg>) -> ToolResult) -> ToolResult {
+    match registry.validate_call(name, args) {
+        .Some(error) => ToolResult.error(error.describe())
+        .None => handler(name, args)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn sample_registry() -> Registry {
+    let registry = Registry.new()
+    let search = Tool.new("search", "Search the web")
+    assert search.add_param(Param.required("query", TypeTag.Text, "what to look for"))
+    assert search.add_param(Param.optional("limit", TypeTag.Integer, "max results"))
+    assert registry.register(search)
+    let clock = Tool.new("clock", "Read the current time")
+    assert registry.register(clock)
+    registry
+}
+
+test "register, lookup and list" {
+    let registry = sample_registry()
+    assert registry.len() == 2
+    assert registry.contains("search")
+    assert !registry.contains("nope")
+    assert registry.list_names() == ["search", "clock"]
+    let found = registry.lookup("search") ?? Tool.new("", "")
+    assert found.description == "Search the web"
+    assert found.params.len() == 2
+    assert registry.lookup("nope").is_none()
+    // Duplicate registration is refused and keeps the original.
+    assert !registry.register(Tool.new("search", "impostor"))
+    assert (registry.lookup("search") ?? Tool.new("", "")).description == "Search the web"
+    assert registry.len() == 2
+}
+
+test "tool and param description" {
+    let registry = sample_registry()
+    let search = registry.lookup("search") ?? Tool.new("", "")
+    assert search.describe() == "search(query: string (required), limit: integer (optional)) — Search the web"
+    assert registry.describe_all() == "search(query: string (required), limit: integer (optional)) — Search the web\nclock() — Read the current time"
+    // Duplicate parameter names are refused.
+    assert !search.add_param(Param.required("query", TypeTag.Text, "again"))
+    assert search.params.len() == 2
+}
+
+test "validation accepts well-formed calls" {
+    let registry = sample_registry()
+    assert registry.validate_call("search", [Arg.text("query", "blood")]).is_none()
+    assert registry.validate_call("search", [Arg.text("query", "blood"), Arg.integer("limit", 5)]).is_none()
+    assert registry.validate_call("clock", []).is_none()
+}
+
+test "validation failures are structured" {
+    let registry = sample_registry()
+    let missing = registry.validate_call("search", [Arg.integer("limit", 5)])
+    assert missing.is_some()
+    let missing_error = missing ?? validation_error(ValidationKind.UnknownTool, "", "", "", "", "")
+    assert missing_error.kind == ValidationKind.MissingRequired
+    assert missing_error.param == "query"
+    assert missing_error.expected == "string"
+    assert missing_error.describe() == "missing_required: tool 'search' is missing required parameter 'query' (string)"
+
+    let mismatch = registry.validate_call("search", [Arg.text("query", "x"), Arg.text("limit", "five")])
+    let mismatch_error = mismatch ?? missing_error.clone()
+    assert mismatch_error.kind == ValidationKind.TypeMismatch
+    assert mismatch_error.param == "limit"
+    assert mismatch_error.expected == "integer"
+    assert mismatch_error.got == "string"
+
+    let unknown_param = registry.validate_call("clock", [Arg.text("zone", "UTC")])
+    let unknown_param_error = unknown_param ?? missing_error.clone()
+    assert unknown_param_error.kind == ValidationKind.UnknownParam
+    assert unknown_param_error.param == "zone"
+
+    let unknown_tool = registry.validate_call("nope", [])
+    let unknown_tool_error = unknown_tool ?? missing_error.clone()
+    assert unknown_tool_error.kind == ValidationKind.UnknownTool
+    assert unknown_tool_error.tool == "nope"
+}
+
+priv fn sample_handler(name: str, args: Vec<Arg>) -> ToolResult {
+    if name == "search" {
+        let query = arg_value(args, "query") ?? ""
+        let limit = arg_value(args, "limit") ?? "10"
+        ToolResult.ok("results for '${query}' (limit ${limit})")
+    } else if name == "clock" {
+        ToolResult.ok("12:00")
+    } else {
+        ToolResult.error("unhandled tool '${name}'")
+    }
+}
+
+test "call validates then dispatches to the handler" {
+    let registry = sample_registry()
+    let ok = registry.call("search", [Arg.text("query", "blood"), Arg.integer("limit", 3)], sample_handler)
+    assert ok.is_ok()
+    assert ok.text() == "results for 'blood' (limit 3)"
+    assert ok.render() == "ok: results for 'blood' (limit 3)"
+
+    // A closure literal fits the same slot.
+    let via_closure = registry.call("clock", [], { name, _args => ToolResult.ok("closure saw ${name}") })
+    assert via_closure.text() == "closure saw clock"
+
+    // Invalid calls never reach the handler; the error is structured.
+    let invalid = registry.call("search", [], sample_handler)
+    assert !invalid.is_ok()
+    assert invalid.render() == "error: missing_required: tool 'search' is missing required parameter 'query' (string)"
+    let unknown = registry.call("nope", [], sample_handler)
+    assert unknown.render() == "error: unknown_tool: no tool named 'nope' is registered"
+}
+
+test "tool result wrapping" {
+    let ok = ToolResult.ok("done")
+    assert ok.is_ok()
+    assert ok.text() == "done"
+    assert ok.render() == "ok: done"
+    let error = ToolResult.error("boom")
+    assert !error.is_ok()
+    assert error.text() == "boom"
+    assert error.render() == "error: boom"
+}
+
+test "arg constructors tag and render values" {
+    assert Arg.text("q", "hi").type_tag == TypeTag.Text
+    assert Arg.integer("n", -7).value == "-7"
+    assert Arg.number("x", 1.5).value == "1.5"
+    assert Arg.bool("flag", true).value == "true"
+    assert Arg.bool("flag", false).type_tag == TypeTag.Bool
+    assert TypeTag.Text.name() == "string"
+    assert TypeTag.Integer.name() == "integer"
+    assert arg_value([Arg.text("a", "1")], "a") == .Some("1")
+    assert arg_value([Arg.text("a", "1")], "b").is_none()
+}

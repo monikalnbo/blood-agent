@@ -1,0 +1,386 @@
+/// blood_rag — retrieval-augmented generation building blocks for
+/// Blood (pre-alpha 0.0.21), zero dependencies.
+///
+///   * `chunk_text`     — overlapping text chunking.
+///   * `dot`/`norm`/`cosine` — vector math.
+///   * `Index`          — in-memory document + embedding index
+///                        with top-k cosine search.
+///   * `demo_embedding` — a bag-of-words hashing embedding so the
+///                        whole pipeline runs end-to-end with no
+///                        external model.
+///
+/// Honesty note: production RAG needs a real embedding model.
+/// This package never calls one — embeddings are supplied by the
+/// caller (`Index.add`), and `demo_embedding` is a lexical
+/// stand-in for examples and tests, not semantic search. Swap in
+/// vectors from any provider and the rest of the pipeline is
+/// unchanged.
+namespace blood_agent.rag
+
+// --------------------------------------------------------------- chunking
+
+priv fn next_char_boundary(text: str, from: u64) -> u64 {
+    let i = from + 1
+    while i < text.len() && !text.is_char_boundary(i) {
+        i += 1
+    }
+    i
+}
+
+/// Split `text` into overlapping chunks of at most `size` bytes,
+/// consecutive chunks sharing `overlap` bytes so context is not
+/// lost at the seams. Cuts land on UTF-8 char boundaries (a chunk
+/// may be a few bytes short of `size`); this is a byte window,
+/// not sentence/word-aware splitting.
+///
+/// Edge cases: empty text or `size == 0` yields no chunks;
+/// `overlap >= size` is clamped to `size - 1` so the window
+/// always advances.
+pub fn chunk_text(text: str, size: u64, overlap: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if size == 0 || text.is_empty() { return out }
+    let ov = if overlap >= size {
+        if size > 1 { size - 1 } else { 0 }
+    } else {
+        overlap
+    }
+    let step = size - ov
+    let start: u64 = 0
+    while start < text.len() {
+        let raw_end = if start + size < text.len() { start + size } else { text.len() }
+        let end = text.floor_char_boundary(raw_end)
+        if end <= start {
+            // One char wider than the window: emit it whole.
+            end = next_char_boundary(text, start)
+        }
+        out.push(text[start..end].clone())
+        if raw_end >= text.len() { return out }
+        let next = text.floor_char_boundary(start + step)
+        if next <= start {
+            next = next_char_boundary(text, start)
+        }
+        start = next
+    }
+    out
+}
+
+// ---------------------------------------------------------- vector helpers
+
+priv fn sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let guess = if x > 1.0 { x } else { 1.0 }
+    let i: i64 = 0
+    while i < 64 {
+        guess = 0.5 * (guess + x / guess)
+        i += 1
+    }
+    guess
+}
+
+/// Dot product over the shared prefix (extra dimensions ignored).
+pub fn dot(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let sum = 0.0
+    let i: u64 = 0
+    while i < n {
+        sum = sum + a[i] * b[i]
+        i += 1
+    }
+    sum
+}
+
+pub fn norm(a: Vec<f64>) -> f64 { sqrt(dot(a, a)) }
+
+/// Cosine similarity in [-1, 1]. A zero norm yields 0; extra
+/// dimensions are ignored (keep one embedding dimension per
+/// index in real use).
+pub fn cosine(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let na = norm(a)
+    let nb = norm(b)
+    if na == 0.0 || nb == 0.0 { return 0.0 }
+    dot(a, b) / (na * nb)
+}
+
+/// L2-normalized copy; the zero vector normalizes to itself.
+pub fn normalize(a: Vec<f64>) -> Vec<f64> {
+    let n = norm(a)
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i < a.len() {
+        out.push(if n == 0.0 { 0.0 } else { a[i] / n })
+        i += 1
+    }
+    out
+}
+
+// --------------------------------------------------------- demo embedding
+
+/// Dimension used by `demo_embedding`.
+pub const DEMO_DIM: u64 = 128
+
+priv fn is_word_byte(code: u64) -> bool {
+    (code >= 48 && code <= 57)      // 0-9
+        || (code >= 65 && code <= 90)   // A-Z
+        || (code >= 97 && code <= 122)  // a-z
+        || code >= 128                  // non-ASCII (UTF-8 bytes)
+}
+
+/// DEMO embedding: bag-of-words hashing. Each word (ASCII
+/// case-folded; non-ASCII byte runs count as one token) is hashed
+/// into one of `dim` buckets and counted, then the vector is
+/// L2-normalized. Retrieval with it is lexical — shared words
+/// score, synonyms do not — which is exactly enough to exercise
+/// chunking/index/search without a model, and not enough for
+/// production. `dim == 0` yields an empty vector.
+pub fn embed_text(text: str, dim: u64) -> Vec<f64> {
+    let vec: Vec<f64> = []
+    if dim == 0 { return vec }
+    let d: u64 = 0
+    while d < dim {
+        vec.push(0.0)
+        d += 1
+    }
+    let hash: u64 = 5381
+    let token_len: u64 = 0
+    let i: u64 = 0
+    while i <= text.len() {
+        let code = if i < text.len() { text.byte(i).to_u64() } else { 32 }
+        if is_word_byte(code) && i < text.len() {
+            let folded = if code >= 65 && code <= 90 { code + 32 } else { code }
+            hash = (hash * 31 + folded) % 1000003
+            token_len += 1
+        } else {
+            if token_len > 0 {
+                let bucket = hash % dim
+                vec[bucket] = vec[bucket] + 1.0
+                hash = 5381
+                token_len = 0
+            }
+        }
+        i += 1
+    }
+    normalize(vec)
+}
+
+/// `embed_text` at the default `DEMO_DIM`. Demo-grade only —
+/// see `embed_text`.
+pub fn demo_embedding(text: str) -> Vec<f64> {
+    embed_text(text, DEMO_DIM)
+}
+
+// ------------------------------------------------------------------- Index
+
+/// One indexed document (or chunk): id, text, and its
+/// caller-supplied embedding.
+pub struct Document {
+    pub id: str
+    pub text: str
+    pub embedding: Vec<f64>
+}
+
+/// A search hit: document id and text, cosine score, and
+/// insertion index (stable tie-breaker / provenance).
+pub struct ScoredDocument {
+    pub id: str
+    pub text: str
+    pub score: f64
+    pub index: u64
+}
+
+/// In-memory vector index with brute-force top-k cosine search,
+/// O(n * dim) per query. Right-sized for prototypes, tools and
+/// agent-scale corpora; use a real vector DB at corpus scale.
+pub struct Index {
+    priv docs: Vec<Document>
+}
+
+pub fn Index.new() -> Index {
+    let docs: Vec<Document> = []
+    Index { docs }
+}
+
+/// Add a document with a caller-supplied embedding (from a real
+/// model in production, `demo_embedding` in examples).
+pub fn Index.add(mut idx: Index, id: str, text: str, embedding: Vec<f64>) {
+    idx.docs.push(Document {
+        id: id.clone(),
+        text: text.clone(),
+        embedding: embedding.clone(),
+    })
+}
+
+/// Convenience pipeline: chunk `text`, embed each chunk with the
+/// demo embedding at `dim`, and add the chunks as
+/// `${id}#0`, `${id}#1`, ... Returns how many chunks were added.
+/// For production embeddings, chunk with `chunk_text` and `add`
+/// each chunk with your model's vectors instead.
+pub fn Index.add_text_demo(mut idx: Index, id: str, text: str, size: u64, overlap: u64, dim: u64) -> u64 {
+    let chunks = chunk_text(text, size, overlap)
+    let i: u64 = 0
+    while i < chunks.len() {
+        idx.add("${id}#${i}", chunks[i], embed_text(chunks[i], dim))
+        i += 1
+    }
+    chunks.len()
+}
+
+pub fn Index.len(idx: Index) -> u64 { idx.docs.len() }
+pub fn Index.is_empty(idx: Index) -> bool { idx.docs.is_empty() }
+pub fn Index.clear(mut idx: Index) { idx.docs.clear() }
+
+/// Top-`k` documents by cosine similarity to `query_vec`, best
+/// first. Ties keep insertion order. `k` larger than the index
+/// returns everything; `k == 0` returns nothing.
+pub fn Index.search(idx: Index, query_vec: Vec<f64>, k: u64) -> Vec<ScoredDocument> {
+    let scores: Vec<f64> = []
+    let i: u64 = 0
+    while i < idx.docs.len() {
+        scores.push(cosine(query_vec, idx.docs[i].embedding))
+        i += 1
+    }
+    let picked: Vec<bool> = []
+    let p: u64 = 0
+    while p < idx.docs.len() {
+        picked.push(false)
+        p += 1
+    }
+    let out: Vec<ScoredDocument> = []
+    let limit = if k < idx.docs.len() { k } else { idx.docs.len() }
+    let round: u64 = 0
+    while round < limit {
+        let best: u64 = 0
+        let have_best = false
+        let j: u64 = 0
+        while j < idx.docs.len() {
+            if !picked[j] && (!have_best || scores[j] > scores[best]) {
+                best = j
+                have_best = true
+            }
+            j += 1
+        }
+        picked[best] = true
+        out.push(ScoredDocument {
+            id: idx.docs[best].id.clone(),
+            text: idx.docs[best].text.clone(),
+            score: scores[best],
+            index: best,
+        })
+        round += 1
+    }
+    out
+}
+
+/// Convenience: embed `query` with the demo embedding at `dim`
+/// (must match the dimension documents were added with) and
+/// search. Demo-grade; production callers embed with their model
+/// and call `search`.
+pub fn Index.search_text_demo(idx: Index, query: str, k: u64, dim: u64) -> Vec<ScoredDocument> {
+    idx.search(embed_text(query, dim), k)
+}
+
+// ------------------------------------------------------------------- tests
+
+priv fn approx(a: f64, b: f64) -> bool {
+    let d = a - b
+    (if d < 0.0 { -d } else { d }) < 0.000001
+}
+
+test "chunking with overlap" {
+    let chunks = chunk_text("abcdefghij", 4, 1)
+    assert chunks.len() == 3
+    assert chunks[0] == "abcd"
+    assert chunks[1] == "defg"   // shares "d" with the previous chunk
+    assert chunks[2] == "ghij"   // shares "g"
+    let no_overlap = chunk_text("abcdefghij", 4, 0)
+    assert no_overlap.len() == 3
+    assert no_overlap[0] == "abcd" && no_overlap[2] == "ij"
+    // Shorter than one window: a single chunk.
+    let single = chunk_text("hi", 100, 10)
+    assert single.len() == 1 && single[0] == "hi"
+}
+
+test "chunking edge cases" {
+    assert chunk_text("", 4, 1).is_empty()
+    assert chunk_text("abc", 0, 0).is_empty()
+    // overlap >= size clamps instead of looping forever.
+    let clamped = chunk_text("abcde", 3, 99)
+    assert clamped.len() == 3
+    assert clamped[0] == "abc" && clamped[1] == "bcd" && clamped[2] == "cde"
+}
+
+test "chunking respects utf8 boundaries" {
+    // Each CJK char is 3 bytes; a 7-byte window holds 2 chars.
+    let chunks = chunk_text("你好世界朋友", 7, 3)
+    assert chunks.len() >= 2
+    assert chunks[0] == "你好"
+    assert chunks[1].contains("好")   // overlap carries a char across
+}
+
+test "vector math" {
+    let a: Vec<f64> = [3.0, 4.0]
+    let b: Vec<f64> = [4.0, -3.0]
+    assert approx(dot(a, b), 0.0)
+    assert approx(norm(a), 5.0)
+    assert approx(cosine(a, a), 1.0)
+    assert approx(cosine(a, b), 0.0)
+    let zero: Vec<f64> = [0.0, 0.0]
+    assert approx(cosine(a, zero), 0.0)
+    let unit = normalize(a)
+    assert approx(norm(unit), 1.0)
+    assert approx(unit[0], 0.6) && approx(unit[1], 0.8)
+}
+
+test "demo embedding shape" {
+    let v = demo_embedding("the cat sat")
+    assert v.len() == DEMO_DIM
+    assert approx(norm(v), 1.0)
+    // Case-insensitive, punctuation-insensitive.
+    assert approx(cosine(demo_embedding("Cat, CAT!"), demo_embedding("cat")), 1.0)
+    // No shared words: (near-)orthogonal.
+    assert cosine(demo_embedding("cat"), demo_embedding("zebra quantum")) < 0.5
+    assert embed_text("x", 0).is_empty()
+    assert approx(norm(demo_embedding("")), 0.0)
+}
+
+test "index search top-k ordering" {
+    let idx = Index.new()
+    idx.add("a", "alpha", [1.0, 0.0, 0.0])
+    idx.add("b", "beta", [0.8, 0.6, 0.0])
+    idx.add("c", "gamma", [0.0, 0.0, 1.0])
+    assert idx.len() == 3
+    let hits = idx.search([1.0, 0.0, 0.0], 2)
+    assert hits.len() == 2
+    assert hits[0].id == "a" && approx(hits[0].score, 1.0)
+    assert hits[1].id == "b"
+    assert hits[0].score > hits[1].score
+    let all = idx.search([0.0, 0.0, 1.0], 99)
+    assert all.len() == 3 && all[0].id == "c"
+    assert idx.search([1.0, 0.0, 0.0], 0).is_empty()
+}
+
+test "end to end retrieval with demo embedding" {
+    let idx = Index.new()
+    idx.add("pets", "the cat sits on the mat and sleeps all day", demo_embedding("the cat sits on the mat and sleeps all day"))
+    idx.add("dogs", "dogs love long walks in the park with their owners", demo_embedding("dogs love long walks in the park with their owners"))
+    idx.add("finance", "stock prices rose after the central bank cut interest rates", demo_embedding("stock prices rose after the central bank cut interest rates"))
+    idx.add("food", "a recipe for tomato pasta with garlic basil and olive oil", demo_embedding("a recipe for tomato pasta with garlic basil and olive oil"))
+    let hits = idx.search_text_demo("cat sleeping on a mat", 2, DEMO_DIM)
+    assert hits.len() == 2
+    assert hits[0].id == "pets"
+    let hits2 = idx.search_text_demo("interest rates and stock prices", 1, DEMO_DIM)
+    assert hits2[0].id == "finance"
+    let hits3 = idx.search_text_demo("tomato pasta recipe", 1, DEMO_DIM)
+    assert hits3[0].id == "food"
+}
+
+test "chunked ingestion pipeline" {
+    let idx = Index.new()
+    let text = "Blood is a language for agents. Agents write Blood code. Blood packages compose into larger agent systems."
+    let added = idx.add_text_demo("doc", text, 48, 12, DEMO_DIM)
+    assert added >= 2
+    assert idx.len() == added
+    let hits = idx.search_text_demo("agents write code", 1, DEMO_DIM)
+    assert hits.len() == 1
+    assert hits[0].id.starts_with("doc#")
+    assert hits[0].score > 0.0
+}

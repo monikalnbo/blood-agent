@@ -1,0 +1,538 @@
+/// blood_agent — a minimal agent loop skeleton for Blood
+/// (pre-alpha 0.0.21): a message model, run configuration, and the
+/// step / stop / retry machinery around a model the caller supplies.
+///
+/// The caller owns the model. Each step, the caller hands the agent
+/// one `ModelOutput` — either a final answer or a tool-call request —
+/// and the skeleton records history, dispatches the call to a handler
+/// function, retries failures with exponential-backoff accounting,
+/// and stops on final answer, step limit, or exhausted retries.
+/// `Agent.run` is the convenience form: pass a model function and a
+/// tool handler as closure-type arguments and it drives the loop.
+///
+/// Why functions are passed per call instead of stored: Blood closures
+/// are second-class — a closure literal can be passed directly as a
+/// call argument but cannot be stored in a local or a struct field
+/// (language reference, "Closures"). Mainstream agent frameworks
+/// (LangChain, OpenAI Agents SDK, ...) hold a model client and
+/// per-tool callables inside the agent object; Blood cannot express
+/// that, so this skeleton keeps only data in the agent (config,
+/// history, counters) and takes behaviour as arguments. A named `fn`
+/// or a closure literal both fit each slot. The upside: the whole run
+/// state is plain inspectable data, and a scripted fake model makes
+/// the loop fully testable offline. The cost: no stored callbacks.
+///
+/// This package is self-contained (no cross-package dependency): it
+/// carries a minimal tool table for name checking. Pair it with the
+/// sibling `blood_tools` package when you need typed parameter
+/// definitions and validation; the shapes here (tool name + argument
+/// text in, ok/error text out) line up with it.
+///
+/// Zero dependencies: only core language + `str` / `Vec`. No I/O, no
+/// clock, no sleeping: backoff is accounted in milliseconds for the
+/// caller to actually wait out, which keeps the skeleton pure.
+namespace blood_agent.agent
+
+/// Who a message is from, mirroring chat-completion roles.
+@derive(Copy, Eq)
+pub enum Role {
+    System
+    User
+    Assistant
+    Tool
+}
+
+/// `"system"`, `"user"`, `"assistant"` or `"tool"`.
+pub fn Role.name(role: Role) -> str {
+    match role {
+        .System => "system",
+        .User => "user",
+        .Assistant => "assistant",
+        .Tool => "tool",
+    }
+}
+
+/// One entry in the conversation history. Plain messages carry only
+/// `content`; an assistant tool-call request also sets `tool_name`
+/// and `tool_args` (the argument payload as text, e.g. JSON), and a
+/// tool result sets `tool_name` to the tool that produced it.
+pub struct Message {
+    pub role: Role
+    pub content: str
+    pub tool_name: Option<str>
+    pub tool_args: Option<str>
+}
+
+pub fn Message.system(content: str) -> Message {
+    Message { role: Role.System, content: content.clone(), tool_name: .None, tool_args: .None }
+}
+
+pub fn Message.user(content: str) -> Message {
+    Message { role: Role.User, content: content.clone(), tool_name: .None, tool_args: .None }
+}
+
+pub fn Message.assistant(content: str) -> Message {
+    Message { role: Role.Assistant, content: content.clone(), tool_name: .None, tool_args: .None }
+}
+
+/// An assistant message requesting a tool call. `content` is whatever
+/// prose accompanied the request (often empty).
+pub fn Message.tool_call(content: str, tool_name: str, tool_args: str) -> Message {
+    Message {
+        role: Role.Assistant,
+        content: content.clone(),
+        tool_name: .Some(tool_name.clone()),
+        tool_args: .Some(tool_args.clone()),
+    }
+}
+
+/// A tool result fed back to the model.
+pub fn Message.tool_result(tool_name: str, content: str) -> Message {
+    Message {
+        role: Role.Tool,
+        content: content.clone(),
+        tool_name: .Some(tool_name.clone()),
+        tool_args: .None,
+    }
+}
+
+/// `"[user] ..."`, `"[assistant] call search({\"q\":\"blood\"})"`,
+/// `"[tool:search] ..."`. One line per message, for transcripts/logs.
+pub fn Message.render(message: Message) -> str {
+    match message.tool_name {
+        .Some(name) => {
+            if message.role == Role.Tool {
+                "[tool:${name}] ${message.content}"
+            } else {
+                let args = message.tool_args ?? ""
+                if message.content.len() > 0 {
+                    "[assistant] ${message.content} call ${name}(${args})"
+                } else {
+                    "[assistant] call ${name}(${args})"
+                }
+            }
+        }
+        .None => "[${message.role.name()}] ${message.content}"
+    }
+}
+
+/// What the model produced on one step: finish, or call a tool.
+/// `Call` carries the tool name and its argument payload as text.
+pub enum ModelOutput {
+    Answer(str)
+    Call(str, str)
+}
+
+pub fn ModelOutput.answer(text: str) -> ModelOutput { ModelOutput.Answer(text.clone()) }
+
+pub fn ModelOutput.call(tool_name: str, tool_args: str) -> ModelOutput {
+    ModelOutput.Call(tool_name.clone(), tool_args.clone())
+}
+
+/// The outcome of running a tool, as text either way.
+pub enum ToolOutcome {
+    Ok(str)
+    Error(str)
+}
+
+pub fn ToolOutcome.ok(text: str) -> ToolOutcome { ToolOutcome.Ok(text.clone()) }
+pub fn ToolOutcome.error(text: str) -> ToolOutcome { ToolOutcome.Error(text.clone()) }
+
+pub fn ToolOutcome.is_ok(outcome: ToolOutcome) -> bool {
+    match outcome {
+        .Ok(_) => true
+        .Error(_) => false
+    }
+}
+
+pub fn ToolOutcome.text(outcome: ToolOutcome) -> str {
+    match outcome {
+        .Ok(text) => text.clone()
+        .Error(text) => text.clone()
+    }
+}
+
+/// Why a run stopped.
+@derive(Copy, Eq)
+pub enum StopReason {
+    FinalAnswer
+    MaxSteps
+    Error
+}
+
+/// `"final_answer"`, `"max_steps"` or `"error"`.
+pub fn StopReason.name(reason: StopReason) -> str {
+    match reason {
+        .FinalAnswer => "final_answer",
+        .MaxSteps => "max_steps",
+        .Error => "error",
+    }
+}
+
+/// The result of one `Agent.step`: keep going, or stopped (and why).
+pub enum StepResult {
+    Continue
+    Stopped(StopReason)
+}
+
+pub fn StepResult.is_stopped(result: StepResult) -> bool {
+    match result {
+        .Continue => false
+        .Stopped(_) => true
+    }
+}
+
+/// Run limits: how many model steps, how many retries per tool call,
+/// and the exponential-backoff base the retry accounting uses
+/// (`backoff_base_ms * 2^attempt` for attempt 0, 1, 2, ...).
+@derive(Copy)
+pub struct Config {
+    pub max_steps: u64
+    pub max_retries: u64
+    pub backoff_base_ms: u64
+}
+
+/// 16 steps, 2 retries per tool call, 250 ms backoff base.
+pub fn Config.default() -> Config {
+    Config { max_steps: 16, max_retries: 2, backoff_base_ms: 250 }
+}
+
+pub fn Config.new(max_steps: u64, max_retries: u64, backoff_base_ms: u64) -> Config {
+    Config { max_steps, max_retries, backoff_base_ms }
+}
+
+/// Milliseconds to wait before retry number `attempt` (0-based):
+/// base, 2*base, 4*base, ... capped at 2^20 * base so a large
+/// attempt count cannot overflow into nonsense.
+pub fn Config.backoff_ms(config: Config, attempt: u64) -> u64 {
+    let capped = if attempt > 20 { 20 } else { attempt }
+    let factor: u64 = 1
+    let i: u64 = 0
+    while i < capped {
+        factor = factor * 2
+        i += 1
+    }
+    config.backoff_base_ms * factor
+}
+
+/// A tool the agent is allowed to call: name + description, the
+/// minimal in-package counterpart of `blood_tools.Tool`.
+pub struct ToolSpec {
+    pub name: str
+    pub description: str
+}
+
+/// The agent: configuration, history, tool table and run counters.
+/// All data, no stored callbacks (see the package note above).
+pub struct Agent {
+    pub config: Config
+    pub history: Vec<Message>
+    pub tools: Vec<ToolSpec>
+    pub steps: u64
+    pub retries_used: u64
+    pub total_backoff_ms: u64
+    pub stopped: Option<StopReason>
+    pub final_answer: Option<str>
+}
+
+pub fn Agent.new(config: Config) -> Agent {
+    Agent {
+        config,
+        history: [],
+        tools: [],
+        steps: 0,
+        retries_used: 0,
+        total_backoff_ms: 0,
+        stopped: .None,
+        final_answer: .None,
+    }
+}
+
+/// An agent whose history starts with a system prompt.
+pub fn Agent.with_system(config: Config, system_prompt: str) -> Agent {
+    let agent = Agent.new(config)
+    agent.history.push(Message.system(system_prompt))
+    agent
+}
+
+/// Allow the model to call `name`. Returns false when already
+/// registered (the original description is kept).
+pub fn Agent.register_tool(mut agent: Agent, name: str, description: str) -> bool {
+    if agent.has_tool(name) { return false }
+    agent.tools.push(ToolSpec { name: name.clone(), description: description.clone() })
+    true
+}
+
+pub fn Agent.has_tool(agent: Agent, name: str) -> bool {
+    let i: u64 = 0
+    while i < agent.tools.len() {
+        if agent.tools[i].name == name { return true }
+        i += 1
+    }
+    false
+}
+
+/// Registered tool names, in registration order.
+pub fn Agent.tool_names(agent: Agent) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < agent.tools.len() {
+        out.push(agent.tools[i].name.clone())
+        i += 1
+    }
+    out
+}
+
+pub fn Agent.push_user(mut agent: Agent, content: str) {
+    agent.history.push(Message.user(content))
+}
+
+pub fn Agent.history_len(agent: Agent) -> u64 { agent.history.len() }
+
+pub fn Agent.is_stopped(agent: Agent) -> bool { agent.stopped.is_some() }
+
+/// The whole history, one rendered message per line.
+pub fn Agent.transcript(agent: Agent) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < agent.history.len() {
+        if i > 0 { out.push("\n") }
+        out.push(agent.history[i].render())
+        i += 1
+    }
+    out
+}
+
+priv fn Agent.stop(mut agent: Agent, reason: StopReason) -> StepResult {
+    agent.stopped = .Some(reason)
+    StepResult.Stopped(reason)
+}
+
+/// Advance the run by one model output.
+///
+/// - Already stopped: returns the recorded reason, changes nothing.
+/// - Step budget spent (`steps >= max_steps`): stops `MaxSteps`
+///   without consuming the output.
+/// - `Answer`: records the assistant message, stops `FinalAnswer`.
+/// - `Call` to an unregistered tool: records the request plus an
+///   error tool result and continues, so the model can self-correct
+///   on the next step (the step budget bounds the loop).
+/// - `Call` to a registered tool: dispatches to `handler`, retrying
+///   an `Error` outcome up to `max_retries` times and accounting
+///   `backoff_ms(attempt)` per retry in `total_backoff_ms` (the
+///   caller does any actual waiting). Success records the tool
+///   result and continues; exhausting retries records the last error
+///   and stops `Error`.
+pub fn Agent.step(mut agent: Agent, output: ModelOutput, handler: (str, str) -> ToolOutcome) -> StepResult {
+    match agent.stopped {
+        .Some(reason) => return StepResult.Stopped(reason)
+        .None => {}
+    }
+    if agent.steps >= agent.config.max_steps {
+        return agent.stop(StopReason.MaxSteps)
+    }
+    agent.steps += 1
+    match output {
+        .Answer(text) => {
+            agent.history.push(Message.assistant(text))
+            agent.final_answer = .Some(text.clone())
+            agent.stop(StopReason.FinalAnswer)
+        }
+        .Call(name, args) => {
+            agent.history.push(Message.tool_call("", name, args))
+            if !agent.has_tool(name) {
+                agent.history.push(Message.tool_result(name, "error: unknown tool '${name}'"))
+                return StepResult.Continue
+            }
+            let attempt: u64 = 0
+            while true {
+                let outcome = handler(name.clone(), args.clone())
+                if outcome.is_ok() {
+                    agent.history.push(Message.tool_result(name, outcome.text()))
+                    return StepResult.Continue
+                }
+                if attempt >= agent.config.max_retries {
+                    agent.history.push(Message.tool_result(name, "error: ${outcome.text()}"))
+                    return agent.stop(StopReason.Error)
+                }
+                agent.retries_used += 1
+                agent.total_backoff_ms += agent.config.backoff_ms(attempt)
+                attempt += 1
+            }
+            StepResult.Continue
+        }
+    }
+}
+
+/// Drive the loop to a stop: repeatedly ask `model` for the next
+/// output given the history so far, and feed it to `Agent.step` with
+/// `handler` for tool calls. Returns the stop reason. Both functions
+/// are closure-type arguments — pass closure literals or named `fn`s
+/// directly at the call site.
+pub fn Agent.run(mut agent: Agent, model: (Vec<Message>) -> ModelOutput, handler: (str, str) -> ToolOutcome) -> StopReason {
+    while true {
+        match agent.stopped {
+            .Some(reason) => return reason
+            .None => {}
+        }
+        if agent.steps >= agent.config.max_steps {
+            agent.stopped = .Some(StopReason.MaxSteps)
+            return StopReason.MaxSteps
+        }
+        let output = model(agent.history.clone())
+        let _result = agent.step(output, handler)
+    }
+    StopReason.Error
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn sample_agent() -> Agent {
+    let agent = Agent.with_system(Config.new(8, 2, 100), "You are a helpful agent.")
+    assert agent.register_tool("search", "Search the web")
+    assert agent.register_tool("clock", "Read the current time")
+    agent.push_user("What time is it in the Blood docs?")
+    agent
+}
+
+priv fn sample_handler(name: str, args: str) -> ToolOutcome {
+    if name == "search" {
+        ToolOutcome.ok("found: Blood is a language for agents (${args})")
+    } else if name == "clock" {
+        ToolOutcome.ok("12:00")
+    } else {
+        ToolOutcome.error("unhandled tool '${name}'")
+    }
+}
+
+test "two tool calls then a final answer" {
+    let agent = sample_agent()
+    let first = agent.step(ModelOutput.call("search", "{\"q\":\"blood\"}"), sample_handler)
+    assert !first.is_stopped()
+    let second = agent.step(ModelOutput.call("clock", "{}"), sample_handler)
+    assert !second.is_stopped()
+    let third = agent.step(ModelOutput.answer("It is 12:00."), sample_handler)
+    assert third.is_stopped()
+    assert agent.stopped == .Some(StopReason.FinalAnswer)
+    assert agent.final_answer == .Some("It is 12:00.")
+    assert agent.steps == 3
+    assert agent.retries_used == 0
+    // system, user, call, result, call, result, answer
+    assert agent.history_len() == 7
+    assert agent.history[0].role == Role.System
+    assert agent.history[1].role == Role.User
+    assert agent.history[2].role == Role.Assistant
+    assert agent.history[2].tool_name == .Some("search")
+    assert agent.history[2].tool_args == .Some("{\"q\":\"blood\"}")
+    assert agent.history[3].role == Role.Tool
+    assert agent.history[3].tool_name == .Some("search")
+    assert agent.history[5].content == "12:00"
+    assert agent.history[6].content == "It is 12:00."
+    assert agent.transcript() == "[system] You are a helpful agent.\n[user] What time is it in the Blood docs?\n[assistant] call search({\"q\":\"blood\"})\n[tool:search] found: Blood is a language for agents ({\"q\":\"blood\"})\n[assistant] call clock({})\n[tool:clock] 12:00\n[assistant] It is 12:00."
+    // Stepping a stopped agent changes nothing.
+    let again = agent.step(ModelOutput.answer("late"), sample_handler)
+    assert again.is_stopped()
+    assert agent.steps == 3
+    assert agent.history_len() == 7
+}
+
+test "run drives a scripted model to the same trajectory" {
+    let agent = sample_agent()
+    // The fake model decides from history length: 2 -> search,
+    // 4 -> clock, 6 -> answer. No stored state needed.
+    let reason = agent.run(
+        { history =>
+            if history.len() <= 2 { ModelOutput.call("search", "{\"q\":\"blood\"}") }
+            else if history.len() <= 4 { ModelOutput.call("clock", "{}") }
+            else { ModelOutput.answer("It is 12:00.") }
+        },
+        sample_handler,
+    )
+    assert reason == StopReason.FinalAnswer
+    assert reason.name() == "final_answer"
+    assert agent.steps == 3
+    assert agent.history_len() == 7
+    assert agent.final_answer == .Some("It is 12:00.")
+}
+
+test "max steps stops the run" {
+    let agent = Agent.with_system(Config.new(2, 0, 100), "sys")
+    assert agent.register_tool("clock", "Read the current time")
+    agent.push_user("loop forever")
+    let reason = agent.run(
+        { _history => ModelOutput.call("clock", "{}") },
+        sample_handler,
+    )
+    assert reason == StopReason.MaxSteps
+    assert reason.name() == "max_steps"
+    assert agent.steps == 2
+    assert agent.final_answer.is_none()
+    // system, user, (call, result) x2
+    assert agent.history_len() == 6
+}
+
+test "tool failure retries with backoff then stops on error" {
+    let agent = Agent.new(Config.new(8, 2, 100))
+    assert agent.register_tool("flaky", "Always fails")
+    agent.push_user("try it")
+    let result = agent.step(
+        ModelOutput.call("flaky", "{}"),
+        { _name, _args => ToolOutcome.error("boom") },
+    )
+    assert result.is_stopped()
+    assert agent.stopped == .Some(StopReason.Error)
+    // Initial attempt + 2 retries; backoff 100 + 200 accounted.
+    assert agent.retries_used == 2
+    assert agent.total_backoff_ms == 300
+    assert agent.steps == 1
+    let last = agent.history[agent.history_len() - 1]
+    assert last.role == Role.Tool
+    assert last.content == "error: boom"
+}
+
+test "unknown tool is fed back and the run continues" {
+    let agent = sample_agent()
+    let result = agent.step(ModelOutput.call("nope", "{}"), sample_handler)
+    assert !result.is_stopped()
+    assert !agent.is_stopped()
+    assert agent.retries_used == 0
+    let last = agent.history[agent.history_len() - 1]
+    assert last.role == Role.Tool
+    assert last.content == "error: unknown tool 'nope'"
+    // The model can still finish afterwards.
+    let done = agent.step(ModelOutput.answer("recovered"), sample_handler)
+    assert done.is_stopped()
+    assert agent.stopped == .Some(StopReason.FinalAnswer)
+}
+
+test "config defaults and backoff schedule" {
+    let config = Config.default()
+    assert config.max_steps == 16
+    assert config.max_retries == 2
+    assert config.backoff_base_ms == 250
+    assert config.backoff_ms(0) == 250
+    assert config.backoff_ms(1) == 500
+    assert config.backoff_ms(2) == 1000
+    assert config.backoff_ms(3) == 2000
+    // Capped, never overflowing.
+    assert config.backoff_ms(100) == config.backoff_ms(20)
+}
+
+test "messages, roles and tool table" {
+    assert Role.System.name() == "system"
+    assert Role.User.name() == "user"
+    assert Role.Assistant.name() == "assistant"
+    assert Role.Tool.name() == "tool"
+    assert Message.user("hi").render() == "[user] hi"
+    assert Message.tool_call("let me check", "search", "{}").render() == "[assistant] let me check call search({})"
+    assert Message.tool_result("search", "hits").render() == "[tool:search] hits"
+    let agent = sample_agent()
+    assert agent.tool_names() == ["search", "clock"]
+    assert agent.has_tool("search")
+    assert !agent.register_tool("search", "impostor")
+    assert agent.tool_names().len() == 2
+    assert ToolOutcome.ok("x").is_ok()
+    assert ToolOutcome.error("y").text() == "y"
+}

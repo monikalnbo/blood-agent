@@ -1,0 +1,496 @@
+/// blood_workflow — a small DAG workflow runner for Blood
+/// (pre-alpha 0.0.21).
+///
+/// A `Workflow` is a set of named `Node`s, each declaring the ids it
+/// depends on and how many times it may be retried. The runner
+/// topologically sorts the graph (reporting cycles and unknown
+/// dependencies instead of guessing), then executes nodes one at a
+/// time in that order. The caller supplies the actual work as a
+/// dispatch function `fn(id, attempt) -> bool`: return true for ok,
+/// false for err. A failed node is retried up to its retry count;
+/// a node whose dependency failed (or was skipped) is skipped, while
+/// independent branches keep running. Every run returns a `Report`
+/// with each node's final status and attempt count.
+///
+/// Execution is deliberately sequential and in-process: no threads, no
+/// persistence, no scheduling. That is the piece small agent pipelines
+/// and build-like task graphs need first, and it keeps the semantics
+/// obvious. Zero dependencies: only the core language.
+namespace blood_agent.workflow
+
+/// One unit of work in the graph. `deps` holds ids of nodes that must
+/// succeed before this one runs. `retries` is the number of *extra*
+/// attempts after the first, so total attempts <= 1 + retries.
+pub struct Node {
+    pub id: str
+    pub name: str
+    pub deps: Vec<str>
+    pub retries: u64
+}
+
+/// A node with dependencies and a retry budget.
+pub fn Node.new(id: str, name: str, deps: Vec<str>, retries: u64) -> Node {
+    Node { id: id.clone(), name: name.clone(), deps: deps.clone(), retries }
+}
+
+/// A node with no dependencies and no retries.
+pub fn Node.simple(id: str, name: str) -> Node {
+    let deps: Vec<str> = []
+    Node.new(id, name, deps, 0)
+}
+
+/// Final state of a node in a run. `Pending` only appears before a run;
+/// a finished report contains `Succeeded`, `Failed`, or `Skipped`.
+@derive(Copy, Eq)
+pub enum NodeStatus {
+    Pending
+    Succeeded
+    Failed
+    Skipped
+}
+
+/// `"pending"` / `"succeeded"` / `"failed"` / `"skipped"`.
+pub fn NodeStatus.name(status: NodeStatus) -> str {
+    match status {
+        .Pending => "pending",
+        .Succeeded => "succeeded",
+        .Failed => "failed",
+        .Skipped => "skipped",
+    }
+}
+
+/// What happened to one node: final status plus how many times the
+/// handler was actually called for it (0 when skipped).
+pub struct NodeResult {
+    pub id: str
+    pub name: str
+    pub status: NodeStatus
+    pub attempts: u64
+}
+
+/// The outcome of one `Workflow.run`. When the graph itself is invalid
+/// (cycle or unknown dependency), `error` says why and there are no
+/// results; otherwise `error` is empty and every node has a result, in
+/// execution (topological) order.
+pub struct Report {
+    priv error: str
+    priv results: Vec<NodeResult>
+}
+
+pub fn Report.error(report: Report) -> str { report.error.clone() }
+pub fn Report.result_count(report: Report) -> u64 { report.results.len() }
+
+/// True when the graph was valid and every node succeeded.
+pub fn Report.is_success(report: Report) -> bool {
+    if report.error.len() > 0 { return false }
+    let i: u64 = 0
+    while i < report.results.len() {
+        if report.results[i].status != NodeStatus.Succeeded { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn clone_result(result: NodeResult) -> NodeResult {
+    NodeResult {
+        id: result.id.clone(),
+        name: result.name.clone(),
+        status: result.status,
+        attempts: result.attempts,
+    }
+}
+
+/// The result at execution-order `index` (a clone), or `.None`.
+pub fn Report.result_at(report: Report, index: u64) -> Option<NodeResult> {
+    if index < report.results.len() {
+        .Some(clone_result(report.results[index]))
+    } else {
+        .None
+    }
+}
+
+/// The result for node `id` (a clone), or `.None`.
+pub fn Report.result(report: Report, id: str) -> Option<NodeResult> {
+    let i: u64 = 0
+    while i < report.results.len() {
+        if report.results[i].id == id {
+            return .Some(clone_result(report.results[i]))
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn Report.count(report: Report, status: NodeStatus) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < report.results.len() {
+        if report.results[i].status == status { n += 1 }
+        i += 1
+    }
+    n
+}
+
+/// One line per node in execution order, plus a summary line:
+///
+/// ```text
+/// fetch: succeeded (attempts=1)
+/// parse: succeeded (attempts=2)
+/// publish: skipped (attempts=0)
+/// summary: 2 succeeded, 0 failed, 1 skipped
+/// ```
+///
+/// An invalid graph renders as a single `error: ...` line.
+pub fn Report.to_text(report: Report) -> str {
+    if report.error.len() > 0 { return "error: ${report.error}\n" }
+    let out = ""
+    let i: u64 = 0
+    while i < report.results.len() {
+        let r = report.results[i]
+        out.push("${r.id}: ${r.status.name()} (attempts=${r.attempts})\n")
+        i += 1
+    }
+    out.push("summary: ${report.count(NodeStatus.Succeeded)} succeeded, ")
+    out.push("${report.count(NodeStatus.Failed)} failed, ")
+    out.push("${report.count(NodeStatus.Skipped)} skipped\n")
+    out
+}
+
+/// A directed acyclic graph of nodes, built by `add_node`.
+pub struct Workflow {
+    priv nodes: Vec<Node>
+}
+
+pub fn Workflow.new() -> Workflow {
+    let nodes: Vec<Node> = []
+    Workflow { nodes }
+}
+
+pub fn Workflow.node_count(workflow: Workflow) -> u64 { workflow.nodes.len() }
+
+priv fn index_of(workflow: Workflow, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < workflow.nodes.len() {
+        if workflow.nodes[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn Workflow.has_node(workflow: Workflow, id: str) -> bool {
+    index_of(workflow, id).is_some()
+}
+
+/// Add a node. Returns false (and changes nothing) when a node with
+/// the same id already exists — ids are the graph's identity, so a
+/// silent overwrite would hide wiring mistakes. Dependencies may be
+/// added before or after the nodes they name; they are checked by
+/// `validate` / `run`, not here.
+pub fn Workflow.add_node(mut workflow: Workflow, node: Node) -> bool {
+    if workflow.has_node(node.id) { return false }
+    workflow.nodes.push(Node.new(node.id, node.name, node.deps, node.retries))
+    true
+}
+
+priv fn contains_id(ids: Vec<str>, id: str) -> bool {
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids[i] == id { return true }
+        i += 1
+    }
+    false
+}
+
+/// Kahn's algorithm, picking the earliest-added ready node each round
+/// so the order is deterministic for a given graph. Returns the order,
+/// or `.None` when some nodes can never become ready (a cycle, or a
+/// dependency on a node that does not exist).
+priv fn sort_ids(workflow: Workflow) -> Option<Vec<str>> {
+    let order: Vec<str> = []
+    while order.len() < workflow.nodes.len() {
+        let progressed = false
+        let i: u64 = 0
+        while i < workflow.nodes.len() {
+            let node = workflow.nodes[i]
+            if !contains_id(order, node.id) {
+                let ready = true
+                let j: u64 = 0
+                while j < node.deps.len() {
+                    if !contains_id(order, node.deps[j]) { ready = false }
+                    j += 1
+                }
+                if ready {
+                    order.push(node.id.clone())
+                    progressed = true
+                    break
+                }
+            }
+            i += 1
+        }
+        if !progressed { return .None }
+    }
+    .Some(order)
+}
+
+/// Node ids in an order where every dependency comes before its
+/// dependents, or `.None` if the graph has a cycle or an unknown
+/// dependency. Use `validate` for the human-readable reason.
+pub fn Workflow.topo_order(workflow: Workflow) -> Option<Vec<str>> {
+    sort_ids(workflow)
+}
+
+/// `""` when the graph is runnable; otherwise a message naming the
+/// problem: an unknown dependency, or the nodes stuck in a cycle.
+pub fn Workflow.validate(workflow: Workflow) -> str {
+    let i: u64 = 0
+    while i < workflow.nodes.len() {
+        let node = workflow.nodes[i]
+        let j: u64 = 0
+        while j < node.deps.len() {
+            if !workflow.has_node(node.deps[j]) {
+                return "node '${node.id}' depends on unknown node '${node.deps[j]}'"
+            }
+            j += 1
+        }
+        i += 1
+    }
+    if sort_ids(workflow).is_some() { return "" }
+    // Name the nodes that can never run: those in or below a cycle.
+    // Re-run Kahn's algorithm keeping the partial order, then report
+    // whatever is left over.
+    let order: Vec<str> = []
+    let stuck = true
+    while stuck {
+        stuck = false
+        let k: u64 = 0
+        while k < workflow.nodes.len() {
+            let node = workflow.nodes[k]
+            if !contains_id(order, node.id) {
+                let ready = true
+                let j: u64 = 0
+                while j < node.deps.len() {
+                    if !contains_id(order, node.deps[j]) { ready = false }
+                    j += 1
+                }
+                if ready {
+                    order.push(node.id.clone())
+                    stuck = true
+                }
+            }
+            k += 1
+        }
+    }
+    let msg = "cycle detected involving:"
+    let m: u64 = 0
+    while m < workflow.nodes.len() {
+        if !contains_id(order, workflow.nodes[m].id) {
+            msg.push(" ${workflow.nodes[m].id}")
+        }
+        m += 1
+    }
+    msg
+}
+
+/// Execute the workflow. `handler(id, attempt)` performs one node's
+/// work — dispatch on `id`, use the 1-based `attempt` to tell retries
+/// apart — and returns true for ok, false for err.
+///
+/// Nodes run sequentially in topological order. A node whose handler
+/// keeps failing is retried up to its `retries` budget, then marked
+/// `Failed`; every (transitive) dependent of a failed or skipped node
+/// is `Skipped` without calling the handler, while unrelated branches
+/// still run. An invalid graph runs nothing and reports the error.
+pub fn Workflow.run(
+    workflow: Workflow, handler: fn(str, u64) -> bool,
+) -> Report {
+    let problem = workflow.validate()
+    let results: Vec<NodeResult> = []
+    if problem.len() > 0 {
+        return Report { error: problem, results }
+    }
+    let order = sort_ids(workflow) ?? results_order_fallback()
+    let i: u64 = 0
+    while i < order.len() {
+        let id = order[i]
+        let node = workflow.nodes[index_of(workflow, id) ?? 0]
+        // Skip when any dependency did not succeed.
+        let blocked = false
+        let j: u64 = 0
+        while j < node.deps.len() {
+            let dep_status = status_of(results, node.deps[j])
+            if dep_status != NodeStatus.Succeeded { blocked = true }
+            j += 1
+        }
+        if blocked {
+            results.push(NodeResult {
+                id: node.id.clone(),
+                name: node.name.clone(),
+                status: NodeStatus.Skipped,
+                attempts: 0,
+            })
+        } else {
+            let attempts: u64 = 0
+            let ok = false
+            while attempts <= node.retries && !ok {
+                attempts += 1
+                ok = handler(node.id, attempts)
+            }
+            results.push(NodeResult {
+                id: node.id.clone(),
+                name: node.name.clone(),
+                status: if ok { NodeStatus.Succeeded } else { NodeStatus.Failed },
+                attempts,
+            })
+        }
+        i += 1
+    }
+    Report { error: "", results }
+}
+
+priv fn results_order_fallback() -> Vec<str> {
+    let empty: Vec<str> = []
+    empty
+}
+
+priv fn status_of(results: Vec<NodeResult>, id: str) -> NodeStatus {
+    let i: u64 = 0
+    while i < results.len() {
+        if results[i].id == id { return results[i].status }
+        i += 1
+    }
+    NodeStatus.Pending
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn diamond() -> Workflow {
+    let workflow = Workflow.new()
+    assert workflow.add_node(Node.simple("fetch", "Fetch"))
+    assert workflow.add_node(Node.new("parse", "Parse", ["fetch"], 0))
+    assert workflow.add_node(Node.new("lint", "Lint", ["fetch"], 0))
+    assert workflow.add_node(Node.new("publish", "Publish", ["parse", "lint"], 0))
+    workflow
+}
+
+test "topological order puts dependencies first" {
+    let workflow = diamond()
+    assert workflow.validate() == ""
+    let order = workflow.topo_order() ?? return
+    assert order.len() == 4
+    assert order[0] == "fetch"
+    assert order[3] == "publish"
+    // parse and lint sit between, in insertion order.
+    assert order[1] == "parse" && order[2] == "lint"
+}
+
+test "nodes may be added before their dependencies" {
+    let workflow = Workflow.new()
+    assert workflow.add_node(Node.new("b", "B", ["a"], 0))
+    assert workflow.add_node(Node.simple("a", "A"))
+    let order = workflow.topo_order() ?? return
+    assert order[0] == "a" && order[1] == "b"
+}
+
+test "duplicate node id is rejected" {
+    let workflow = Workflow.new()
+    assert workflow.add_node(Node.simple("a", "A"))
+    assert !workflow.add_node(Node.simple("a", "A again"))
+    assert workflow.node_count() == 1
+    assert workflow.has_node("a")
+    assert !workflow.has_node("nope")
+}
+
+test "cycle is detected and named, and nothing runs" {
+    let workflow = Workflow.new()
+    assert workflow.add_node(Node.new("a", "A", ["c"], 0))
+    assert workflow.add_node(Node.new("b", "B", ["a"], 0))
+    assert workflow.add_node(Node.new("c", "C", ["b"], 0))
+    assert workflow.add_node(Node.simple("free", "Free"))
+    assert workflow.topo_order().is_none()
+    let problem = workflow.validate()
+    assert problem.contains("cycle detected")
+    assert problem.contains("a") && problem.contains("b") && problem.contains("c")
+    let report = workflow.run({ _id, _attempt => true })
+    assert report.error().contains("cycle detected")
+    assert report.result_count() == 0
+    assert !report.is_success()
+    assert report.to_text().contains("error: cycle detected")
+}
+
+test "unknown dependency is reported by name" {
+    let workflow = Workflow.new()
+    assert workflow.add_node(Node.new("a", "A", ["ghost"], 0))
+    assert workflow.topo_order().is_none()
+    let problem = workflow.validate()
+    assert problem.contains("unknown node 'ghost'")
+    let report = workflow.run({ _id, _attempt => true })
+    assert report.error().contains("ghost")
+    assert report.result_count() == 0
+}
+
+test "a flaky node succeeds on retry" {
+    let workflow = Workflow.new()
+    assert workflow.add_node(Node.simple("fetch", "Fetch"))
+    assert workflow.add_node(Node.new("parse", "Parse", ["fetch"], 2))
+    // parse fails its first two attempts, succeeds on the third.
+    let report = workflow.run({ id, attempt =>
+        if id == "parse" { attempt >= 3 } else { true }
+    })
+    assert report.is_success()
+    let parse = report.result("parse") ?? return
+    assert parse.status == NodeStatus.Succeeded
+    assert parse.attempts == 3
+    assert (report.result("fetch") ?? return).attempts == 1
+}
+
+test "exhausted retries fail the node and skip dependents only" {
+    let workflow = diamond()
+    // Rebuild with a retry budget on parse, which always fails.
+    let wf = Workflow.new()
+    assert wf.add_node(Node.simple("fetch", "Fetch"))
+    assert wf.add_node(Node.new("parse", "Parse", ["fetch"], 1))
+    assert wf.add_node(Node.new("lint", "Lint", ["fetch"], 0))
+    assert wf.add_node(Node.new("publish", "Publish", ["parse", "lint"], 0))
+    assert workflow.node_count() == 4
+    let report = wf.run({ id, _attempt => id != "parse" })
+    assert !report.is_success()
+    let parse = report.result("parse") ?? return
+    assert parse.status == NodeStatus.Failed
+    assert parse.attempts == 2
+    let publish = report.result("publish") ?? return
+    assert publish.status == NodeStatus.Skipped
+    assert publish.attempts == 0
+    // The independent lint branch still ran.
+    assert (report.result("lint") ?? return).status == NodeStatus.Succeeded
+    assert report.count(NodeStatus.Succeeded) == 2
+    assert report.count(NodeStatus.Failed) == 1
+    assert report.count(NodeStatus.Skipped) == 1
+}
+
+test "skipping propagates transitively" {
+    let workflow = Workflow.new()
+    assert workflow.add_node(Node.simple("a", "A"))
+    assert workflow.add_node(Node.new("b", "B", ["a"], 0))
+    assert workflow.add_node(Node.new("c", "C", ["b"], 0))
+    let report = workflow.run({ _id, _attempt => false })
+    assert (report.result("a") ?? return).status == NodeStatus.Failed
+    assert (report.result("b") ?? return).status == NodeStatus.Skipped
+    assert (report.result("c") ?? return).status == NodeStatus.Skipped
+    assert (report.result("c") ?? return).attempts == 0
+}
+
+test "report text lists every node and a summary" {
+    let workflow = Workflow.new()
+    assert workflow.add_node(Node.simple("fetch", "Fetch"))
+    assert workflow.add_node(Node.new("parse", "Parse", ["fetch"], 1))
+    let report = workflow.run({ id, attempt =>
+        if id == "parse" { attempt >= 2 } else { true }
+    })
+    assert report.to_text()
+        == "fetch: succeeded (attempts=1)\nparse: succeeded (attempts=2)\nsummary: 2 succeeded, 0 failed, 0 skipped\n"
+    assert report.result_at(0).is_some()
+    assert report.result_at(99).is_none()
+    assert report.result("nope").is_none()
+}
