@@ -1,18 +1,26 @@
 name: CI
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        blood: ["0.0.21", "0.0.22"]
+        blood: ["0.0.21", "0.0.22", "0.0.23"]
     name: test (blood ${{ matrix.blood }})
+    env:
+      BLOOD_CACHE_DIR: ${{ runner.temp }}/blood-cache-${{ matrix.blood }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Blood ${{ matrix.blood }}
         run: |
-          curl -fsSL -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v${{ matrix.blood }}/blood-${{ matrix.blood }}-linux-x86_64.tar.gz
+          curl -fsSL -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v${{ matrix.blood }}/blood-${{ matrix.blood }}-linux-x86_64.tar.gz"
           mkdir -p "$HOME/.local/blood" && tar -xzf blood.tar.gz -C "$HOME/.local/blood"
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
       - run: blood --version
@@ -20,3 +28,27 @@ jobs:
         run: blood pkg update
       - name: Run tests
         run: blood test
+
+  canary:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    name: canary (blood latest)
+    env:
+      BLOOD_CACHE_DIR: ${{ runner.temp }}/blood-cache-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install latest Blood release
+        run: |
+          tag=$(curl -fsSL https://api.github.com/repos/anomalyco/blood/releases/latest | python3 -c "import json,sys; print(json.load(sys.stdin)['tag_name'])")
+          ver="${tag#v}"
+          echo "Testing upstream Blood release: $tag"
+          curl -fsSL -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/${tag}/blood-${ver}-linux-x86_64.tar.gz"
+          mkdir -p "$HOME/.local/blood" && tar -xzf blood.tar.gz -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+      - run: blood --version
+      - name: Refresh pinned official packages
+        run: blood pkg update
+      - name: Check and test against latest
+        run: |
+          blood check
+          blood test
