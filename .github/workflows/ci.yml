@@ -16,5 +16,7 @@ jobs:
           mkdir -p "$HOME/.local/blood" && tar -xzf blood.tar.gz -C "$HOME/.local/blood"
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
       - run: blood --version
+      - name: Refresh pinned official packages for this toolchain
+        run: blood pkg update || true
       - name: Run tests
         run: blood test

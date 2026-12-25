@@ -2,7 +2,10 @@
   "name": "blood_agent",
   "version": "0.1.0",
   "license": "APACHENC-1.0",
-  "blood_version_tested": "0.0.21, 0.0.22",
+  "blood_version_tested": [
+    "0.0.21",
+    "0.0.22"
+  ],
   "modules": {
     "agent": {
       "namespace": "blood_agent.agent",
@@ -190,5 +193,6 @@
         "pub fn Workflow.run("
       ]
     }
-  }
+  },
+  "blood_version_min": "0.0.21"
 }
