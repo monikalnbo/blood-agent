@@ -20,6 +20,19 @@ Blood 是一门 AI agent 写代码用的语言，绝大部分 Blood 代码由 AI
 | 0.0.21 | [v0.1.0-blood0.0.21](https://github.com/monikalnbo/blood-agent/releases/tag/v0.1.0-blood0.0.21) | ✅ 已实测（[CI](https://github.com/monikalnbo/blood-agent/actions)） |
 | 0.0.22 | [v0.1.0-blood0.0.22](https://github.com/monikalnbo/blood-agent/releases/tag/v0.1.0-blood0.0.22) | ✅ 已实测（[CI](https://github.com/monikalnbo/blood-agent/actions)） |
 
+## 快速验证与宿主边界
+
+| 项目 | 说明 |
+|---|---|
+| **核心入口（Entry point）** | [`agent.blood`](https://github.com/monikalnbo/blood-agent/blob/main/agent.blood)（其余模块：[`tools.blood`](https://github.com/monikalnbo/blood-agent/blob/main/tools.blood)、[`memory.blood`](https://github.com/monikalnbo/blood-agent/blob/main/memory.blood)、[`rag.blood`](https://github.com/monikalnbo/blood-agent/blob/main/rag.blood)、[`workflow.blood`](https://github.com/monikalnbo/blood-agent/blob/main/workflow.blood)） |
+| **已测编译器版本** | Blood `0.0.21`、`0.0.22`（CI 已接入 `0.0.23` 与每日 `latest` canary） |
+| **一条命令验证** | `blood check && blood test` |
+| **负例测试（Negative fixtures）** | 步数超限/重试耗尽停止（`agent.blood`）、重复节点/成环/未知依赖 DAG 报错（`workflow.blood`）、缺失或非法工具参数拦截（`tools.blood`） |
+
+**Blood 与宿主边界：**
+- **Blood 侧负责：** 纯状态机与逻辑骨架——步数/停止/重试记账、工具参数结构校验、保留 system 消息的历史截断、暴力余弦检索、顺序拓扑 DAG 执行。
+- **宿主侧必须负责：** 真实 LLM / embedding 接口调用、真实时钟与退避等待、工具副作用沙箱与权限授权、重试幂等性/防重放、状态持久化以及 token/预算上限锁定。（注：`memory.summarize` 为占位钩子，`rag.demo_embedding` 仅做 ASCII 词袋哈希，并非语义向量。）
+
 
 ## 安装
 

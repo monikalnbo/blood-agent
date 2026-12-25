@@ -26,6 +26,19 @@ Pick the package build that matches your Blood toolchain:
 | 0.0.21 | [v0.1.0-blood0.0.21](https://github.com/monikalnbo/blood-agent/releases/tag/v0.1.0-blood0.0.21) | ✅ tested ([CI](https://github.com/monikalnbo/blood-agent/actions)) |
 | 0.0.22 | [v0.1.0-blood0.0.22](https://github.com/monikalnbo/blood-agent/releases/tag/v0.1.0-blood0.0.22) | ✅ tested ([CI](https://github.com/monikalnbo/blood-agent/actions)) |
 
+## Quick verification & boundary contract
+
+| Item | Value |
+|---|---|
+| **Entry point** | [`agent.blood`](https://github.com/monikalnbo/blood-agent/blob/main/agent.blood) (plus [`tools.blood`](https://github.com/monikalnbo/blood-agent/blob/main/tools.blood), [`memory.blood`](https://github.com/monikalnbo/blood-agent/blob/main/memory.blood), [`rag.blood`](https://github.com/monikalnbo/blood-agent/blob/main/rag.blood), [`workflow.blood`](https://github.com/monikalnbo/blood-agent/blob/main/workflow.blood)) |
+| **Verified compiler** | Blood `0.0.21`, `0.0.22` (`0.0.23` + `latest` canary configured in CI) |
+| **One-command check** | `blood check && blood test` |
+| **Negative fixtures** | Max-step / retry exhaustion stops (`agent.blood`), duplicate-node / cycle / unknown-dependency DAG errors (`workflow.blood`), and missing/invalid tool-arg validation (`tools.blood`) |
+
+**Blood vs. Host boundary:**
+- **Blood owns:** pure state machines — step/stop/retry accounting, tool schema validation, system-preserving history truncation, brute-force cosine search, and sequential topological DAG execution.
+- **Host MUST own:** real LLM/embedding API calls, actual clock & backoff sleeping, side-effect sandboxing/authorization for tool calls, idempotency/dedup across retries, durable state persistence, and token/cost budget enforcement. (`memory.summarize` is a placeholder hook and `rag.demo_embedding` is lexical ASCII hashing, not semantic search.)
+
 
 ## Install
 
