@@ -10,6 +10,17 @@ Blood 是一门 AI agent 写代码用的语言，绝大部分 Blood 代码由 AI
 
 **最低 Blood 版本：0.0.21。** 在 Blood 0.0.21 与 0.0.22（pre-alpha，CI 矩阵：最新版+上一版）上实测。除 `std` 外零依赖。
 
+## Blood 版本对照表
+
+像 Minecraft 的 mod 一样，每个 Blood 版本对应一个适配包版本。
+按你的 Blood 工具链版本选对应的包：
+
+| Blood 版本 | 包版本 | 状态 |
+|---|---|---|
+| 0.0.21 | [v0.1.0-blood0.0.21](https://github.com/monikalnbo/blood-agent/releases/tag/v0.1.0-blood0.0.21) | ✅ 已实测（[CI](https://github.com/monikalnbo/blood-agent/actions)） |
+| 0.0.22 | [v0.1.0-blood0.0.22](https://github.com/monikalnbo/blood-agent/releases/tag/v0.1.0-blood0.0.22) | ✅ 已实测（[CI](https://github.com/monikalnbo/blood-agent/actions)） |
+
+
 ## 安装
 
 ```sh

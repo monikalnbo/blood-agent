@@ -16,6 +16,17 @@ large a package is, only whether the function it needs works.
 
 **Minimum Blood version: 0.0.21.** Tested on Blood 0.0.21 and 0.0.22 (CI matrix: latest + previous) (pre-alpha). Zero dependencies beyond `std`.
 
+## Blood version compatibility
+
+Like Minecraft mods, each Blood version gets its own adapted release.
+Pick the package build that matches your Blood toolchain:
+
+| Blood version | Package release | Status |
+|---|---|---|
+| 0.0.21 | [v0.1.0-blood0.0.21](https://github.com/monikalnbo/blood-agent/releases/tag/v0.1.0-blood0.0.21) | ✅ tested ([CI](https://github.com/monikalnbo/blood-agent/actions)) |
+| 0.0.22 | [v0.1.0-blood0.0.22](https://github.com/monikalnbo/blood-agent/releases/tag/v0.1.0-blood0.0.22) | ✅ tested ([CI](https://github.com/monikalnbo/blood-agent/actions)) |
+
+
 ## Install
 
 ```sh
